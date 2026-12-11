@@ -5,27 +5,262 @@ on:
     branches: [main, master, develop]
   pull_request:
 
+# Least privilege: every job only reads the repo. Fork code never gets write
+# access or secrets.
+permissions:
+  contents: read
+
+# A new push to the same branch cancels the in-flight run: this is a library,
+# so validating the newest tree is what matters.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pin the patch level explicitly. Several stdlib CVEs are fixed only at
+  # 1.27.4, and the coverage ratchet is calibrated on this toolchain — a
+  # floating version would silently move both.
+  GO_VERSION: "1.27.4"
+  GOLANGCI_VERSION: v2.15.0
+  GOVULNCHECK_VERSION: v1.10.0
+
+# ubuntu-24.04 is pinned (not -latest) so an image rollout cannot silently
+# change the toolchain underneath the gate.
 jobs:
-  test:
-    name: test & build
-    runs-on: ubuntu-latest
-
+  # Cheap structural checks run first and in parallel, so a formatting or
+  # tidy mistake fails in seconds instead of after the 4-minute race run.
+  fmt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
         with:
-          go-version: "1.24"
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
           cache: true
 
-      - name: Test all packages
-        run: go test ./... -count=1 -race
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needed on:"; echo "$unformatted"; exit 1
+          fi
 
-      - name: Repeat concurrency tests
-        run: go test -count=5 ./structured/ ./workerpool/ ./conc/ ./event/ ./queue/ ./lifecycle/ ./hook/
+  vet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: go vet
+        run: go vet ./...
+
+  # go.mod must already be tidy: a dirty module graph must never ship.
+  deps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: go mod tidy is a no-op
+        run: |
+          cp go.mod go.mod.bak
+          if [ -f go.sum ]; then cp go.sum go.sum.bak; fi
+          go mod tidy
+          diff -u go.mod.bak go.mod || { echo "go.mod was not tidy"; exit 1; }
+          if [ -f go.sum.bak ]; then
+            diff -u go.sum.bak go.sum || { echo "go.sum was not tidy"; exit 1; }
+          fi
+
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: ${{ env.GOLANGCI_VERSION }}
+          # Full scan on both push and PR. A library's lint baseline is its
+          # own guarantee to consumers, so "only new issues" would let the
+          # baseline rot between releases.
+          args: ./...
+
+  # Race detector: the whole point of this module is concurrency primitives.
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Test with race detector
+        run: |
+          set -o pipefail
+          go test -race -v -timeout 10m ./... 2>&1 | tee /tmp/test.log
+
+      - name: Failure summary
+        if: failure()
+        run: |
+          {
+            echo "## test: failing packages"
+            echo '```'
+            grep -E '^FAIL\s' /tmp/test.log || echo "(no package-level FAIL line recorded)"
+            echo '```'
+            echo "## test: failed tests / race reports"
+            echo '```'
+            grep -E '^\s*--- FAIL|WARNING: DATA RACE|^GOLEAK|^===== ' /tmp/test.log || echo "(none recorded)"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: test-log
+          path: /tmp/test.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Concurrency packages get a second pass: a race that shows up once in five
+  # runs is still a race, and these packages are the reason this module exists.
+  concurrency-repeat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Repeat concurrency tests (-count=5)
+        # The full package list, ./queue/ included. The queue it used to exclude
+        # deadlocked under repetition, which is why the package was listed as a
+        # known issue instead of dropping the count. `make stress`
+        # (-count=50) is the check for that class of defect; this job only
+        # catches what reproduces within the CI budget.
+        run: |
+          set -o pipefail
+          go test -race -count=5 -timeout 10m \
+            ./structured/ ./workerpool/ ./conc/ ./event/ \
+            ./lifecycle/ ./hook/ ./queue/ 2>&1 | tee /tmp/repeat.log
+
+      - name: Failure summary
+        if: failure()
+        run: |
+          {
+            echo "## concurrency-repeat: failures"
+            echo '```'
+            grep -E '^FAIL\s|WARNING: DATA RACE|^\s*--- FAIL' /tmp/repeat.log || echo "(none recorded)"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: concurrency-repeat-log
+          path: /tmp/repeat.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Per-package coverage ratchet — the gate that keeps a refactor from
+  # quietly deleting test coverage.
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
 
       - name: Coverage ratchet
         run: bash scripts/check-coverage.sh
+
+  # Public API compatibility: this is an importable library, so a breaking
+  # change is a release blocker, not a style question.
+  api:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # apidiff builds the base revision from a worktree; the base commit
+          # must exist locally, which a depth-1 clone does not guarantee.
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Install apidiff
+        run: go install golang.org/x/exp/cmd/apidiff@latest
+
+      - name: Check public API against base
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.sha || 'HEAD^' }}
+        run: bash scripts/check-api.sh "$BASE_REF"
+
+  vuln:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION} ./...
+
+  # Build all packages plus the sub-trees that `go build ./...` does not reach
+  # (they are their own modules).
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
 
       - name: Build all packages
         run: go build ./...
@@ -38,45 +273,3 @@ jobs:
           go build -C examples/http_server -v ./...
           go build -C examples/worker -v ./...
           go build -C examples/license -v ./...
-
-      - name: Vulnerability check
-        run: go install golang.org/x/vuln/cmd/govulncheck@latest && govulncheck ./...
-
-  api:
-    name: api compatibility
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.24"
-          cache: true
-
-      - name: Install apidiff
-        run: go install golang.org/x/exp/cmd/apidiff@latest
-
-      - name: Check public API against base
-        env:
-          BASE_REF: ${{ github.event.pull_request.base.sha || 'HEAD^' }}
-        run: bash scripts/check-api.sh "$BASE_REF"
-
-  lint:
-    name: golangci-lint
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.24"
-          cache: true
-
-      - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
-        with:
-          version: v2.12.2

@@ -53,7 +53,6 @@ func TestMSQueueMultiProducer(t *testing.T) {
 	q := NewMSQueue[int]()
 	var wg sync.WaitGroup
 	for p := 0; p < producers; p++ {
-		p := p
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

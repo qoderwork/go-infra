@@ -193,10 +193,14 @@ func cmdVerify(args []string) {
 	v.WithFingerprint(machine.Fingerprint)
 
 	var lic *licensing.License
+	// err is declared once here: the previous `aesKey, err :=` form shadowed
+	// it inside the if-block, so the assignment below silently targeted the
+	// outer err — correct at runtime, but ineffassign flags the shadowed
+	// declaration and a future edit could easily misread which err is live.
 	if *aesKeyPath != "" {
-		aesKey, err := os.ReadFile(*aesKeyPath)
-		if err != nil {
-			fatal(fmt.Errorf("read AES key: %w", err))
+		aesKey, readErr := os.ReadFile(*aesKeyPath)
+		if readErr != nil {
+			fatal(fmt.Errorf("read AES key: %w", readErr))
 		}
 		lic, err = v.VerifyEncrypted(data, aesKey)
 	} else {

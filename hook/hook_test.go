@@ -59,7 +59,9 @@ func TestUseTTLCache(t *testing.T) {
 
 	// 等待过期后再次调用，应重新回源
 	time.Sleep(150 * time.Millisecond)
-	v, hit, err = cacheFn(1)
+	// `hit` is asserted below, so it must be captured; `v` is not re-read
+	// here (the value is checked in the earlier blocks), hence `_`.
+	_, hit, err = cacheFn(1)
 	assert.NoError(t, err)
 	assert.False(t, hit, "过期后不应命中缓存")
 	assert.Equal(t, 2, calls, "过期后应重新回源")

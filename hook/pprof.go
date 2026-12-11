@@ -26,6 +26,9 @@ func UsePProf(w io.WriteCloser) func() {
 	}
 	return func() {
 		pprof.StopCPUProfile()
-		w.Close()
+		// The returned func has no error channel, and by this point the
+		// profile has already been written. A Close failure means the final
+		// flush to disk was lost; there is no caller left to report it to.
+		_ = w.Close()
 	}
 }

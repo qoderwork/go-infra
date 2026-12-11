@@ -128,7 +128,6 @@ func TestContextPoolCancelsSiblingsOnError(t *testing.T) {
 func TestResultPoolKeepsSubmissionOrder(t *testing.T) {
 	p := NewResultPool[int]().WithMaxGoroutines(3)
 	for i := 0; i < 25; i++ {
-		i := i
 		p.Go(func() int {
 			time.Sleep(time.Duration(25-i%5) * time.Microsecond)
 			return i
@@ -182,7 +181,6 @@ func TestStreamCallbacksRunInSubmissionOrder(t *testing.T) {
 	s := NewStream().WithMaxGoroutines(4)
 	var order []int
 	for i := 0; i < 20; i++ {
-		i := i
 		s.Go(func() Callback {
 			time.Sleep(time.Duration(20-i%4) * time.Microsecond)
 			return func() { order = append(order, i) }

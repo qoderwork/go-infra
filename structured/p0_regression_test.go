@@ -39,7 +39,6 @@ func TestStreamDefaultSelfCompletingTasks(t *testing.T) {
 	s := NewStream()
 	var order []int
 	for i := 0; i < 6; i++ {
-		i := i
 		s.Go(func() Callback {
 			return func() { order = append(order, i) }
 		})
