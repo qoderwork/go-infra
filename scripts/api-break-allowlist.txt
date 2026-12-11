@@ -1,0 +1,38 @@
+# Deliberate public API removals, consumed by scripts/check-api.sh.
+#
+# WHY THIS FILE EXISTS
+#
+# apidiff flags every incompatible change against the base revision, and it
+# cannot tell a mistake from a decision. Removing an exported symbol is
+# sometimes the point of a commit, so this file records the removals that were
+# reviewed and accepted. Anything NOT listed here still fails the gate.
+#
+# FORMAT
+#
+# One entry per line, copied verbatim from apidiff output WITHOUT the leading
+# "- " (e.g. write "./queue.LockFree: removed", not "- ./queue.LockFree: removed").
+# "#" starts a comment. Matching is exact: a typo does not silently pass.
+#
+# RULES
+#
+#   1. Only removals go here. Additions are compatible and never need an entry.
+#   2. Every entry must name the replacement and the commit that did it.
+#      "Temporarily allowed" is not a valid reason — that is how allowlists rot.
+#   3. Deleting an entry is how you prove a rename is finished. An allowlist
+#      entry that no longer matches apidiff output is dead weight and should be
+#      removed once the removal leaves the comparison window.
+#   4. Removals require a minor version bump (0.1.x -> 0.2.0) and a migration
+#      note in README.md. The gate cannot check that; a human must.
+
+# --- queue: LockFree replaced by the generic MPMC (commit 7f7966c) -----------
+# The old bounded CAS ring queue deadlocked under concurrency (a consumer could
+# read a stale-low putPos, pass the emptiness check, and drive getPos past
+# putPos, which made the unsigned fullness test underflow and turned every
+# later Put into "full"). MPMC[T] implements Vyukov's bounded MPMC algorithm,
+# where the readiness evidence and the claimed position are the same slot, so
+# no decision spans two counters. It is also generic, so element type is no
+# longer boxed into interface{}. Migration: LockFree -> MPMC[T], NewLockFree
+# -> NewMPMC[T]; Put/Get become Enqueue/Dequeue returning error, with
+# ErrQueueFull/ErrQueueEmpty replacing the bool results.
+./queue.LockFree: removed
+./queue.NewLockFree: removed
