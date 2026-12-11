@@ -30,7 +30,7 @@ github.com/qoderwork/go-infra/licensing 80
 github.com/qoderwork/go-infra/licensing/machine 55
 github.com/qoderwork/go-infra/lifecycle 80
 github.com/qoderwork/go-infra/mathutil 100
-github.com/qoderwork/go-infra/queue 86
+github.com/qoderwork/go-infra/queue 94
 github.com/qoderwork/go-infra/randutil 90
 github.com/qoderwork/go-infra/reason 96
 github.com/qoderwork/go-infra/sliceutil 88

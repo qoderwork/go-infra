@@ -30,7 +30,7 @@ type msNode[T any] struct {
 // queue based on the Michael-Scott algorithm. The zero value is NOT usable;
 // create one with NewMSQueue.
 //
-// Unlike LockFree, MSQueue never reports "full": it grows as needed and both
+// Unlike MPMC, MSQueue never reports "full": it grows as needed and both
 // Enqueue and Dequeue are non-blocking (they retry on contention).
 //
 // Go's garbage collector makes the classic ABA problem impossible here, so

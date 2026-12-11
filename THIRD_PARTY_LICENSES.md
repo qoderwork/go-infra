@@ -49,3 +49,20 @@ material only; no code from it is included in this repository.
 `panjf2000/ants` (MIT) and `panjf2000/gnet/v2/pkg/pool/goroutine` (Apache-2.0)
 were reviewed as design references for `workerpool/`. That package is an
 original implementation and contains no code copied from either project.
+
+`1024cores.net` (Dmitry Vyukov) describes the bounded multi-producer /
+multi-consumer queue that `queue/mpmc.go` implements: two monotonic position
+counters plus a per-slot sequence number. The write-up is public domain, and the
+file is an independent implementation of that algorithm with no copied code; the
+attribution lives in the type's doc comment.
+
+The `LockFree` queue that `queue/mpmc.go` replaced followed the shape of
+[yireyun/go-queue](https://github.com/yireyun/go-queue) (Apache-2.0) as
+transmitted by
+[xiaonanln/go-lockfree-queue](https://github.com/xiaonanln/go-lockfree-queue),
+without the upstream copyright header that Apache-2.0 requires. None of that code
+remains in this repository. [golang-design/lockfree](https://github.com/golang-design/lockfree),
+[amirylm/lockfree](https://github.com/amirylm/lockfree),
+[bruceshao/lockfree](https://github.com/bruceshao/lockfree) and
+[bsv-blockchain/go-lockfree-queue](https://github.com/bsv-blockchain/go-lockfree-queue)
+were reviewed as design references only and contributed no code.

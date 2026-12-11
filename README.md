@@ -12,7 +12,7 @@ Go 基础设施工具集，用于构建生产级应用。
 | [structured](./structured) | 结构化并发：WaitGroup（panic 传播）、限流任务池、Error/Context/ResultPool、并发 Map/ForEach、有序 Stream、Collector、指数退避 Retry |
 | [workerpool](./workerpool) | 进程级常驻工作池：N 个常驻 worker + 缓冲队列、显式 `ErrQueueFull`、ctx 背压与关闭、panic 恢复不杀 worker |
 | [conc](./conc) | fire-and-forget 助手与并发数据结构：GoRun/GoSafe/Timer、泛型 Map、TTLMap/TTLCache、PanicStack |
-| [queue](./queue) | 无锁队列：有界 CAS 环形队列 `LockFree`、无界 Michael-Scott 泛型队列 `MSQueue[T]`、非并发安全 `CirQueue` |
+| [queue](./queue) | 无锁队列：有界泛型 MPMC 环形队列 `MPMC[T]`（Vyukov 算法，支持 `Close` 语义）、无界 Michael-Scott 泛型队列 `MSQueue[T]`、非并发安全 `CirQueue` |
 | [event](./event) | 类型安全的事件总线（观察者模式），泛型 `Bus[T]` |
 | **缓冲与内存** | |
 | [buffer/ring](./buffer/ring) | 环形缓冲区：实现 `io.Reader`/`io.Writer`，支持自动扩容、ReadFrom/WriteTo |
