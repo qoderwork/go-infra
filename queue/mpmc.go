@@ -55,8 +55,15 @@ type paddedCounter struct {
 }
 
 // slot 是环形缓冲区中的一个位置。seq 是生产者/消费者握手所发布的内容，
-// 因此它不能与相邻槽位的 seq 共用一条 cache line；val 位于其后、自成一列，
-// 这没问题——val 正是双方需要交接的数据本身。
+// 因此它不能与相邻槽位的 seq 共用一条 cache line——填充把槽位撑到至少 64 字节
+// （实测 slot[int] 为 72 字节，slot[[128]byte] 为 192），所以相邻 seq 必定分处不同 line。
+//
+// 代价是 val 落在本槽位的尾部（偏移 64），会与下一个槽位的 seq 共用一条 line（sizeof(T)
+// 不是 64 的整数倍时）。这不是要消除的伪共享：val 正是双方需要交接的数据本身，
+// 而且 Go 没有对齐属性、填充长度又不能依赖 unsafe.Sizeof(T)，泛型下无法把步长凑到
+// 64 的整数倍。唯一能完全分开的写法是拆成 seqs []paddedCounter 与 vals []T 两个平行数组，
+// 实测比当前布局慢一到两成（同一轮基准：拆分版 1P1C 38ns、16P16C 223ns，未拆分版
+// 31ns、209ns）：一次操作要多摸一条无关的 cache line。
 type slot[T any] struct {
 	seq atomic.Uint64
 	_   [counterPad]byte
@@ -77,6 +84,10 @@ type slot[T any] struct {
 //
 //   - Enqueue 与 Dequeue 从不阻塞、也不等待空间或数据：它们返回
 //     ErrQueueFull / ErrQueueEmpty。因竞争导致的重试在内部完成。
+//     这些重试分支是“读到位置后 head/tail 已被别人推走”的陈旧读重取，不是在等对手
+//     完成发布：埋点计数显示 1 对 1 时两者都是 0 次，16 对 16 时每次运行约 7 万次。
+//     实测把这里的 runtime.Gosched 换成纯自旋会更慢（4/8/16 对分别约 +6%/+8%/+11%），
+//     因为抢不到位置的线程占住了一个本可让出的核。
 //   - 容量全部可用（不需要为区分“满”与“空”牺牲一个槽位），且位置是 64 位的，
 //     因此 32 位实现里那些回绕边界情况在这里不存在。
 //   - Close 拒绝后续 Enqueue，等待已进入临界区的生产者离开，并保证已发布的元素
@@ -86,12 +97,12 @@ type slot[T any] struct {
 //     大约还要为每个元素付出 64 字节。
 //
 // 性能（本包的 BenchmarkMPMC*，2026-12-11，i9-11900，8 字节元素，容量 1024）：
-// 单生产者单消费者搬运一个元素约 30ns，比同容量缓冲 channel（约 58ns）快约 1.9 倍。
-// 但对数一多结论反转——4 对约 150ns、16 对约 230ns，而 channel 稳定在约 60-90ns，
+// 单生产者单消费者搬运一个元素约 28ns，比同容量缓冲 channel（约 58ns）快约 2 倍。
+// 但配对数一多结论反转——4 对约 155ns、16 对约 210ns，而 channel 稳定在约 60-90ns，
 // 原因是调用方对“满”的 Enqueue 或“空”的 Dequeue 做重试时，会占掉一个 channel 本可以让出的核。
 // 所以本队列的优势在于生产者/消费者不能阻塞的场景（轮询循环、非阻塞关停、有延迟预算要求），
-// 而工作负载本来愿意睡在 channel 上时它反而更慢。上面单对的数字里，约有 16ns 是为 Close
-// 的不丢失保证所支付的那两次原子更新。
+// 而工作负载本来愿意睡在 channel 上时它反而更慢。上面单对的数字里，约有 11ns 是为 Close
+// 的不丢失保证所支付的那两次原子更新（见 BenchmarkMPMCProducerToken）。
 //
 // Len、IsEmpty、Cap 都只是参考值；只有 Enqueue 或 Dequeue 返回的错误才是同步点。
 type MPMC[T any] struct {
@@ -139,7 +150,7 @@ func NewMPMC[T any](capacity int) *MPMC[T] {
 // enterProducer 把一个在飞的 Enqueue 登记进来，或者报告队列已关闭。
 // 每次成功登记都必须与 leaveProducer 配对。
 //
-// 无竞争时每对调用约 11ns，占单生产者热路径的 50% 左右（2026-12-11 实测于 i9-11900），
+// 无竞争时每对调用约 11ns，占单生产者热路径的约四成（2026-12-11 实测于 i9-11900），
 // 而它换来的正是不丢失保证：没有在飞计数，Dequeue 就无法区分“已排空”与
 // “某个生产者已过关闭检查、但还没申领槽位”，从而可能在仍有元素即将送达时
 // 提前返回 ErrQueueClosed。
@@ -165,12 +176,23 @@ func (q *MPMC[T]) leaveProducer() {
 // Enqueue 把 val 放入队列。没有空闲槽位时返回 ErrQueueFull，Close 生效后返回
 // ErrQueueClosed。在 Close 运行时已经登记为在飞生产者的调用会正常完成，
 // 其元素仍然可读。
+//
+// 登记与注销之间只有一个出口，因此 leaveProducer 恰好调用一次。写成 defer 同样正确，
+// 但实测在单线程热路径上贵约 10%（约 3ns）；而写成“每个 return 前手工注销”的多出口
+// 形式，任何日后新增的提前 return 只要漏掉一次，state 的在飞计数就永久非零，
+// Close 会无限自旋——所以取单出口这种既省 defer 又没有泄漏面的写法。
 func (q *MPMC[T]) Enqueue(val T) error {
 	if !q.enterProducer() {
 		return ErrQueueClosed
 	}
-	defer q.leaveProducer()
+	err := q.publish(val)
+	q.leaveProducer()
+	return err
+}
 
+// publish 申领 tail 所指的那个槽位、写入负载并发布。调用方必须已成功 enterProducer，
+// 并且在本函数返回后 leaveProducer，否则 Close 会等待一个并不存在的在飞生产者。
+func (q *MPMC[T]) publish(val T) error {
 	for {
 		pos := q.tail.v.Load()
 		s := &q.buffer[pos&q.mask]

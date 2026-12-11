@@ -173,6 +173,57 @@ func TestMPMCCloseRejectsEnqueueAndDrainsPendingItems(t *testing.T) {
 	assert.ErrorIs(t, err, ErrQueueClosed)
 }
 
+// TestMPMCRejectedEnqueuesStillDeregister 守护 Enqueue 的登记/注销配对：无论是被
+// “满”拒绝还是被“已关闭”拒绝，在飞计数都必须回到零。漏掉任何一条出口的
+// leaveProducer，症状不是 panic 而是 Close 永久自旋，所以用带看门狗的 Close
+// 加一次对 state 的直接断言，两种失败方式都盖住。
+func TestMPMCRejectedEnqueuesStillDeregister(t *testing.T) {
+	q := NewMPMC[int](2)
+
+	// 先确定性地走到“满”这条拒绝路径，再关队列，否则 Close 可能抢在前面，
+	// 这条路径一次都不执行、守卫也就形同虚设。
+	assert.NoError(t, q.Enqueue(1))
+	assert.NoError(t, q.Enqueue(2))
+	assert.ErrorIs(t, q.Enqueue(3), ErrQueueFull)
+	closeWithin(t, q, "after a full-rejection")
+
+	// 再让生产者与 Close 重叠，覆盖拒绝与关闭握手交织的情形。
+	var pushing sync.WaitGroup
+	pushing.Add(1)
+	go func() {
+		defer pushing.Done()
+		for i := 0; i < 1000; i++ {
+			_ = q.Enqueue(i)
+		}
+	}()
+	closeWithin(t, q, "during traffic")
+	pushing.Wait()
+
+	for i := 0; i < 4; i++ {
+		assert.ErrorIs(t, q.Enqueue(i), ErrQueueClosed)
+	}
+	closeWithin(t, q, "after closed-path rejections")
+
+	// 只剩关闭位：任何残留的在飞登记都会让这个值大于 closedBit。
+	assert.Equal(t, closedBit, q.state.v.Load())
+}
+
+// closeWithin 调用 Close 并要求它在限定时间内返回。
+func closeWithin(t *testing.T, q *MPMC[int], label string) {
+	t.Helper()
+
+	done := make(chan struct{})
+	go func() {
+		q.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("%s: Close did not return; an Enqueue left the active-producer count nonzero", label)
+	}
+}
+
 // TestMPMCCloseDuringTrafficKeepsEveryAcceptedItem 是关闭竞争用例的回归测试：
 // 一个通过了关闭检查但尚未发布的生产者仍处在自己的临界区内，因此只要还有生产者在飞，
 // 消费者就不能断定“已关闭且已排空”。凡是 Enqueue 返回 nil 的元素，必须仍然可被取出。
