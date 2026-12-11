@@ -2,7 +2,9 @@ package cache
 
 import "sync"
 
-// ThreadSafeLRU is a thread-safe LRU cache.
+// ThreadSafeLRU is a thread-safe LRU cache. The zero value is not usable: the
+// inner cache is nil, so the first Add dereferences a nil pointer. Create the
+// value with NewThreadSafeLRU or NewThreadSafeLRUWithEviction instead.
 type ThreadSafeLRU struct {
 	cache     *LRU
 	mu        sync.RWMutex
@@ -21,6 +23,11 @@ func NewThreadSafeLRU(maxEntries int) *ThreadSafeLRU {
 
 // NewThreadSafeLRUWithEviction creates a new thread-safe LRU cache with an eviction callback.
 // The callback is invoked outside the lock, so it is safe to call back into the cache.
+//
+// Delivery is per operation rather than global: each public method drains the entries its own
+// inner call evicted and fires them after releasing the lock. So callbacks from concurrent
+// operations may interleave, and a callback that re-enters the cache finishes its own batch
+// before the batch it was called from continues. Every evicted entry is delivered exactly once.
 func NewThreadSafeLRUWithEviction(maxEntries int, onEvicted func(key Key, value any)) *ThreadSafeLRU {
 	c := NewThreadSafeLRU(maxEntries)
 	c.onEvicted = onEvicted
@@ -107,7 +114,8 @@ func (c *ThreadSafeLRU) Len() int {
 	return c.cache.Len()
 }
 
-// Clear purges all stored items from the cache.
+// Clear purges all stored items from the cache. The callbacks fire in unspecified order:
+// the inner cache walks a map, so recency is not the traversal order here.
 func (c *ThreadSafeLRU) Clear() {
 	c.mu.Lock()
 	c.cache.Clear()

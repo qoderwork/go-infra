@@ -3,6 +3,7 @@ package cache
 import (
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/qoderwork/go-infra/assert"
 )
@@ -137,5 +138,67 @@ func TestThreadSafeLRUPeek(t *testing.T) {
 	}
 	if v, ok := c.Peek("missing"); ok || v != nil {
 		t.Fatalf("Peek(missing) = %v, %v, want nil false", v, ok)
+	}
+}
+
+// TestThreadSafeLRUConcurrentEvictedExactlyOnce backs the delivery guarantee stated on
+// NewThreadSafeLRUWithEviction. Handing the pending list off inside the lock is what makes
+// it correct, and also what could go wrong: drained too late and another operation delivers
+// this batch (order shuffled, still once), drained by the wrong owner and a batch is lost.
+// Every key is unique across goroutines, so after the final Clear each key must have been
+// reported exactly once. The callback re-enters the cache, which is where a naive drain
+// would hand a batch to the wrong caller.
+func TestThreadSafeLRUConcurrentEvictedExactlyOnce(t *testing.T) {
+	const workers, perWorker, capacity = 8, 500, 8
+
+	var mu sync.Mutex
+	counts := make(map[Key]int, workers*perWorker)
+
+	var c *ThreadSafeLRU
+	c = NewThreadSafeLRUWithEviction(capacity, func(k Key, v any) {
+		c.Peek(k)
+		_ = c.Len()
+		_ = c.Keys()
+		mu.Lock()
+		counts[k]++
+		mu.Unlock()
+	})
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(base int) {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				k := base + i
+				c.Add(k, k)
+			}
+		}(w * (perWorker + 1))
+	}
+
+	// Re-entering the cache from Clear's callbacks can evict more entries, so Clear
+	// belongs inside the measured window, with a watchdog: a drain that fires under
+	// the lock would self-deadlock here rather than fail an assertion.
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		c.Clear()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("eviction callbacks did not finish")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(counts) != workers*perWorker {
+		t.Fatalf("%d distinct keys reported, want %d", len(counts), workers*perWorker)
+	}
+	for k, n := range counts {
+		if n != 1 {
+			t.Fatalf("key %v reported %d times, want exactly once", k, n)
+		}
 	}
 }
