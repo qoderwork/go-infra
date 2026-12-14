@@ -135,3 +135,102 @@ func TestMSQueueConcurrentProducersAndConsumers(t *testing.T) {
 		t.Fatalf("queue should be empty, len=%d", q.Len())
 	}
 }
+
+// TestMSQueueDequeueAdvanceFallingTail pins the branch in Dequeue where
+// head == tail but head.next != nil, i.e. the tail pointer has fallen behind
+// the real list. The code there is a single line — q.tail.CompareAndSwap(tail,
+// next) — and until this test existed it was only reachable on a scheduler
+// race: with one producer and one consumer the tail is always advanced by
+// Enqueue, so the branch never fired and coverage of queue/msqueue.go drifted
+// between runs (observed 94.0% on CI versus 95.7-96.6% locally, which made the
+// coverage ratchet fail on main while passing on develop for the same commit).
+//
+// Enqueue advances tail with a best-effort CAS, so a lost CAS legitimately
+// leaves tail behind — the state below is reachable in production, not an
+// artefact. Reaching it deterministically means rewinding tail to head after
+// the list has grown, which is exactly what a lost CAS produces.
+func TestMSQueueDequeueAdvanceFallingTail(t *testing.T) {
+	q := NewMSQueue[int]()
+
+	// Build a list of three nodes: sentinel -> 1 -> 2.
+	q.Enqueue(1)
+	q.Enqueue(2)
+
+	if q.Len() != 2 {
+		t.Fatalf("setup: len=%d, want 2", q.Len())
+	}
+
+	// Rewind tail to head so the queue looks like "producer linked the nodes
+	// but never got to publish the new tail". head == tail while
+	// head.next != nil is precisely the lagging-tail state.
+	head := q.head.Load()
+	q.tail.Store(head)
+
+	// Dequeue must still deliver the real first element: it has to notice the
+	// lagging tail, advance it, then take the value. A queue that trusted the
+	// tail pointer here would wrongly report "empty".
+	v, ok := q.Dequeue()
+	if !ok {
+		t.Fatal("Dequeue reported empty on a non-empty queue with a lagging tail")
+	}
+	if v != 1 {
+		t.Fatalf("Dequeue = %d, want 1 (FIFO must survive the tail repair)", v)
+	}
+
+	// The repair must have advanced tail past the sentinel: otherwise every
+	// later operation would redo the same repair.
+	if q.tail.Load() == head {
+		t.Fatal("tail was not advanced while repairing")
+	}
+
+	// The remaining element must still be dequeuable in order.
+	v, ok = q.Dequeue()
+	if !ok || v != 2 {
+		t.Fatalf("second Dequeue = (%d, %v), want (2, true)", v, ok)
+	}
+	if _, ok := q.Dequeue(); ok {
+		t.Fatal("queue should be drained")
+	}
+	if !q.IsEmpty() {
+		t.Fatalf("IsEmpty=%v after draining, len=%d", q.IsEmpty(), q.Len())
+	}
+}
+
+// TestMSQueueEnqueueAdvanceFallingTail pins the symmetric branch in Enqueue:
+// tail points at a node whose next is already set. Enqueue must help the tail
+// catch up instead of linking behind it, or the new node would be attached to
+// the wrong place and the FIFO order would break. Same reachability argument
+// as above: the help advance is a CAS that can lose.
+func TestMSQueueEnqueueAdvanceFallingTail(t *testing.T) {
+	q := NewMSQueue[int]()
+
+	q.Enqueue(1)
+	q.Enqueue(2)
+
+	// Rewind tail to the sentinel, leaving sentinel.next = node(1).
+	head := q.head.Load()
+	q.tail.Store(head)
+
+	// Enqueue must walk forward and append after node(2), not after the
+	// sentinel — appending to a node whose next is non-nil would corrupt the
+	// list.
+	q.Enqueue(3)
+
+	var got []int
+	for {
+		v, ok := q.Dequeue()
+		if !ok {
+			break
+		}
+		got = append(got, v)
+	}
+	want := []int{1, 2, 3}
+	if len(got) != len(want) {
+		t.Fatalf("drained %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("drained %v, want %v", got, want)
+		}
+	}
+}
