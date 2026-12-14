@@ -17,10 +17,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Pin the patch level explicitly. Several stdlib CVEs are fixed only at
-  # 1.27.4, and the coverage ratchet is calibrated on this toolchain — a
-  # floating version would silently move both.
-  GO_VERSION: "1.27.4"
+  # Pin the patch level explicitly. The coverage ratchet is calibrated on this
+  # toolchain, and the standard library CVEs are only fixed at 1.27.5
+  # (GO-2026-7038 / json, GO-2026-7049+7051+7052 / net/http); a floating
+  # version would silently move both the gate and the vuln result.
+  GO_VERSION: "1.27.5"
   GOLANGCI_VERSION: v2.15.0
   GOVULNCHECK_VERSION: v1.10.0
 

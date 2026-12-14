@@ -1,6 +1,6 @@
 module github.com/qoderwork/go-infra/examples/license
 
-go 1.27.4
+go 1.27.5
 
 require github.com/qoderwork/go-infra v0.0.0
 
