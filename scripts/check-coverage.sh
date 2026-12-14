@@ -18,7 +18,23 @@ while read -r pkg pct; do
 done <"$baseline"
 
 raw="$(mktemp)"
-if ! go test -cover ./... -count=1 >"$raw" 2>&1; then
+# -p=1 and -cpu=4 are load-bearing, not tuning. The queue package has statements
+# on CAS-lost / stale-read retry paths, and the number of times those windows open
+# depends on how many test binaries and OS threads compete for cores. Measurements
+# on the same tree (golang:1.27.5, 24-core host):
+#
+#   -p=default -cpu=default, 24 busy loops  -> 94.9-96.6%
+#   -p=1 -cpu=1                             -> 94.9%
+#   -p=1 -cpu=4, 24 busy loops              -> 99.1-100%
+#
+# So it is the pinned GOMAXPROCS that opens the retry windows; -p=1 removes the
+# other packages' binaries from the contest so the result no longer depends on
+# runner size. Both are required: keeping only -p=1 still leaves GOMAXPROCS at
+# NumCPU, and keeping only -cpu=4 still lets other test binaries steal cores.
+# Keep -cpu a single value: with a list such as -cpu=1,4, go test re-runs every
+# test in the same process, and packages holding a global registry (reason) panic
+# on the second pass.
+if ! go test -cover ./... -count=1 -p=1 -cpu=4 >"$raw" 2>&1; then
   cat "$raw"
   echo "::error::go test -cover failed"
   exit 1

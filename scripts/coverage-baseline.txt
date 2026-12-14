@@ -20,6 +20,12 @@
 # extracted into testable functions.
 # licensing/machine and cache are platform-branch heavy and are tracked
 # separately; do not use them as an excuse to lower other packages.
+#
+# queue is only comparable across runs because check-coverage.sh measures with
+# -p=1 -cpu=4: the remaining sub-100% statements there are contention paths
+# (msqueue.go:61/90 retry after a lost CAS, mpmc.go:256 re-check while another
+# consumer finishes draining). Under the default -p=NumCPU the same package
+# measures 94.9%, which is why the gate used to flip between runs.
 github.com/qoderwork/go-infra/assert 91
 github.com/qoderwork/go-infra/buffer/elastic 72
 github.com/qoderwork/go-infra/buffer/linkedlist 85
